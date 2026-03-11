@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""
+chrome-agent: Direct CDP (Chrome DevTools Protocol) CLI.
+Talks to Chrome via WebSocket — no MCP middleware needed.
+
+Usage:
+    chrome tabs                          # List all open tabs
+    chrome eval <tab> '<js>'             # Evaluate JS in a tab
+    chrome navigate <tab> <url>          # Navigate tab to URL
+    chrome screenshot <tab> [path]       # Take screenshot
+    chrome snapshot <tab>                # Get accessibility tree
+    chrome click <tab> <selector>        # Click element by CSS selector
+    chrome fill <tab> <selector> <value> # Fill input field
+    chrome new <url>                     # Open new tab
+    chrome close <tab>                   # Close tab
+
+Tab selection: by index number OR partial title/URL match.
+"""
+
+import asyncio
+import base64
+import json
+import os
+import sys
+import urllib.request
+
+try:
+    import websockets
+except ImportError:
+    print("ERROR: websockets not installed. Run: pip3 install websockets", file=sys.stderr)
+    sys.exit(1)
+
+# Load config
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chrome-config.json")
+try:
+    with open(CONFIG_PATH) as f:
+        CONFIG = json.load(f)
+except Exception:
+    CONFIG = {"port": 9222, "host": "localhost", "timeout": 10}
+
+HOST = CONFIG.get("host", "localhost")
+PORT = CONFIG.get("port", 9222)
+TIMEOUT = CONFIG.get("timeout", 10)
+CDP_URL = f"http://{HOST}:{PORT}"
+
+# ─── Tab Discovery ───────────────────────────────────────────────
+
+def get_tabs():
+    """Fetch all open tabs via CDP HTTP API."""
+    url = f"{CDP_URL}/json"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            tabs = json.loads(resp.read())
+        return [t for t in tabs if t.get("type") == "page"]
+    except Exception as e:
+        print(f"ERROR: Cannot connect to Chrome on {CDP_URL}\n{e}", file=sys.stderr)
+        print(f"Make sure Chrome is running with --remote-debugging-port={PORT}", file=sys.stderr)
+        sys.exit(1)
+
+def resolve_tab(identifier):
+    """Resolve a tab by index number or partial title/URL match."""
+    tabs = get_tabs()
+    if not tabs:
+        print("ERROR: No tabs found", file=sys.stderr)
+        sys.exit(1)
+
+    # Try numeric index first
+    try:
+        idx = int(identifier)
+        if 0 <= idx < len(tabs):
+            return tabs[idx]
+        print(f"ERROR: Tab index {idx} out of range (0-{len(tabs)-1})", file=sys.stderr)
+        sys.exit(1)
+    except ValueError:
+        pass
+
+    # Partial match on title or URL (case-insensitive)
+    query = identifier.lower()
+    matches = [t for t in tabs if query in t.get("title", "").lower() or query in t.get("url", "").lower()]
+    if len(matches) == 1:
+        return matches[0]
+    elif len(matches) > 1:
+        print(f"Multiple tabs match '{identifier}':")
+        for i, t in enumerate(matches[:10]):
+            print(f"  [{tabs.index(t)}] {t['title'][:70]}")
+        print(f"Use a more specific query or tab index.", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print(f"ERROR: No tab matching '{identifier}'", file=sys.stderr)
+        sys.exit(1)
+
+# ─── CDP Communication ───────────────────────────────────────────
+
+_msg_id = 0
+
+def next_id():
+    global _msg_id
+    _msg_id += 1
+    return _msg_id
+
+async def cdp_send(ws_url, method, params=None):
+    """Send a CDP command and return the result."""
+    msg_id = next_id()
+    msg = {"id": msg_id, "method": method}
+    if params:
+        msg["params"] = params
+
+    async with websockets.connect(ws_url, max_size=50 * 1024 * 1024) as ws:
+        await ws.send(json.dumps(msg))
+        while True:
+            response = json.loads(await asyncio.wait_for(ws.recv(), timeout=TIMEOUT))
+            if response.get("id") == msg_id:
+                if "error" in response:
+                    return {"error": response["error"]}
+                return response.get("result", {})
+
+async def cdp_send_multi(ws_url, commands):
+    """Send multiple CDP commands on one connection, return list of results."""
+    results = []
+    async with websockets.connect(ws_url, max_size=50 * 1024 * 1024) as ws:
+        for method, params in commands:
+            msg_id = next_id()
+            msg = {"id": msg_id, "method": method}
+            if params:
+                msg["params"] = params
+            await ws.send(json.dumps(msg))
+            while True:
+                response = json.loads(await asyncio.wait_for(ws.recv(), timeout=TIMEOUT))
+                if response.get("id") == msg_id:
+                    if "error" in response:
+                        results.append({"error": response["error"]})
+                    else:
+                        results.append(response.get("result", {}))
+                    break
+    return results
+
+# ─── Commands ─────────────────────────────────────────────────────
+
+def cmd_tabs():
+    """List all open tabs."""
+    tabs = get_tabs()
+    for i, tab in enumerate(tabs):
+        title = tab.get("title", "(no title)")[:70]
+        url = tab.get("url", "")[:60]
+        print(f"[{i:3d}] {title}")
+        print(f"      {url}")
+    print(f"\nTotal: {len(tabs)} tabs")
+
+def cmd_eval(tab_id, js_code):
+    """Evaluate JavaScript in a tab."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    result = asyncio.run(cdp_send(ws_url, "Runtime.evaluate", {
+        "expression": js_code,
+        "returnByValue": True,
+        "awaitPromise": True,
+        "userGesture": True,
+    }))
+
+    if "error" in result:
+        print(f"CDP Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    eval_result = result.get("result", {})
+    exception = result.get("exceptionDetails")
+    if exception:
+        desc = exception.get("exception", {}).get("description", str(exception))
+        print(f"JS Error: {desc}", file=sys.stderr)
+        sys.exit(1)
+
+    value = eval_result.get("value")
+    if value is None and eval_result.get("type") == "undefined":
+        print("undefined")
+    elif isinstance(value, (dict, list)):
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+    else:
+        print(value)
+
+def cmd_navigate(tab_id, url):
+    """Navigate a tab to a URL."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    result = asyncio.run(cdp_send(ws_url, "Page.navigate", {"url": url}))
+
+    if "error" in result:
+        print(f"Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    frame_id = result.get("frameId", "unknown")
+    print(f"Navigated to {url} (frame: {frame_id})")
+
+def cmd_screenshot(tab_id, path=None):
+    """Take a screenshot of a tab."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    result = asyncio.run(cdp_send(ws_url, "Page.captureScreenshot", {
+        "format": "png",
+    }))
+
+    if "error" in result:
+        print(f"Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    data = result.get("data", "")
+    if not data:
+        print("ERROR: Empty screenshot data", file=sys.stderr)
+        sys.exit(1)
+
+    img_bytes = base64.b64decode(data)
+    if path:
+        with open(path, "wb") as f:
+            f.write(img_bytes)
+        print(f"Screenshot saved to {path} ({len(img_bytes)} bytes)")
+    else:
+        # Output base64 for piping
+        print(data)
+
+def cmd_snapshot(tab_id):
+    """Get accessibility tree of a tab."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    # Use Runtime.evaluate to get a simplified a11y-like snapshot via JS
+    js = """
+    (function() {
+        function walk(el, depth) {
+            if (depth > 6) return [];
+            const results = [];
+            const tag = el.tagName ? el.tagName.toLowerCase() : '';
+            const role = el.getAttribute ? (el.getAttribute('role') || '') : '';
+            const text = (el.innerText || '').slice(0, 100).replace(/\\n/g, ' ');
+            const name = el.getAttribute ? (el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('placeholder') || '') : '';
+            const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
+            const id = el.id || '';
+
+            if (tag && (text || name || role || ['input','button','a','select','textarea','img','h1','h2','h3','h4'].includes(tag))) {
+                let line = tag;
+                if (id) line += '#' + id;
+                if (role) line += '[role=' + role + ']';
+                if (name) line += ' name="' + name.slice(0,50) + '"';
+                if (tag === 'a' && href) line += ' href="' + href.slice(0,80) + '"';
+                if (tag === 'input') {
+                    line += ' type=' + (el.type || 'text');
+                    if (el.value) line += ' value="' + el.value.slice(0,50) + '"';
+                }
+                if (text && !['script','style'].includes(tag)) {
+                    line += ' "' + text.slice(0,80) + '"';
+                }
+                results.push('  '.repeat(depth) + line);
+            }
+
+            if (el.children) {
+                for (const child of el.children) {
+                    results.push(...walk(child, depth + 1));
+                }
+            }
+            return results;
+        }
+        return walk(document.body, 0).slice(0, 500).join('\\n');
+    })()
+    """
+
+    result = asyncio.run(cdp_send(ws_url, "Runtime.evaluate", {
+        "expression": js,
+        "returnByValue": True,
+    }))
+
+    if "error" in result:
+        print(f"Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    value = result.get("result", {}).get("value", "")
+    print(value)
+
+def cmd_click(tab_id, selector):
+    """Click an element by CSS selector."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    # Use JS to find element, get its position, and click it
+    js = f"""
+    (function() {{
+        const el = document.querySelector({json.dumps(selector)});
+        if (!el) return {{ error: 'Element not found: ' + {json.dumps(selector)} }};
+        const rect = el.getBoundingClientRect();
+        el.click();
+        return {{ clicked: true, tag: el.tagName, x: rect.x + rect.width/2, y: rect.y + rect.height/2 }};
+    }})()
+    """
+
+    result = asyncio.run(cdp_send(ws_url, "Runtime.evaluate", {
+        "expression": js,
+        "returnByValue": True,
+        "userGesture": True,
+    }))
+
+    if "error" in result:
+        print(f"CDP Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    value = result.get("result", {}).get("value", {})
+    if isinstance(value, dict) and value.get("error"):
+        print(f"Error: {value['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Clicked {value.get('tag', '?')} at ({value.get('x', 0):.0f}, {value.get('y', 0):.0f})")
+
+def cmd_fill(tab_id, selector, value):
+    """Fill an input element by CSS selector."""
+    tab = resolve_tab(tab_id)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    js = f"""
+    (function() {{
+        const el = document.querySelector({json.dumps(selector)});
+        if (!el) return {{ error: 'Element not found: ' + {json.dumps(selector)} }};
+        el.focus();
+        el.value = {json.dumps(value)};
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return {{ filled: true, tag: el.tagName, value: el.value.slice(0, 50) }};
+    }})()
+    """
+
+    result = asyncio.run(cdp_send(ws_url, "Runtime.evaluate", {
+        "expression": js,
+        "returnByValue": True,
+        "userGesture": True,
+    }))
+
+    if "error" in result:
+        print(f"CDP Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    res_value = result.get("result", {}).get("value", {})
+    if isinstance(res_value, dict) and res_value.get("error"):
+        print(f"Error: {res_value['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Filled {res_value.get('tag', '?')} with \"{res_value.get('value', '')}\"")
+
+def cmd_new(url):
+    """Open a new tab."""
+    # Use CDP Target.createTarget
+    # Need to connect to browser websocket, not a tab
+    browser_ws = None
+    try:
+        with urllib.request.urlopen(f"{CDP_URL}/json/version", timeout=5) as resp:
+            info = json.loads(resp.read())
+            browser_ws = info.get("webSocketDebuggerUrl")
+    except Exception as e:
+        print(f"ERROR: Cannot get browser WebSocket URL: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not browser_ws:
+        print("ERROR: No browser WebSocket URL available", file=sys.stderr)
+        sys.exit(1)
+
+    result = asyncio.run(cdp_send(browser_ws, "Target.createTarget", {"url": url}))
+
+    if "error" in result:
+        print(f"Error: {result['error'].get('message', result['error'])}", file=sys.stderr)
+        sys.exit(1)
+
+    target_id = result.get("targetId", "unknown")
+    print(f"Opened new tab: {url} (target: {target_id})")
+
+def cmd_close(tab_id):
+    """Close a tab."""
+    tab = resolve_tab(tab_id)
+    target_id = tab.get("id", "")
+
+    # Use HTTP API to close
+    try:
+        url = f"{CDP_URL}/json/close/{target_id}"
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            resp.read()
+        print(f"Closed tab: {tab.get('title', '?')[:60]}")
+    except Exception as e:
+        print(f"Error closing tab: {e}", file=sys.stderr)
+        sys.exit(1)
+
+# ─── Main ─────────────────────────────────────────────────────────
+
+def usage():
+    print("""Usage: chrome <command> [args...]
+
+Commands:
+    tabs                          List all open tabs
+    eval <tab> '<js>'             Evaluate JS in a tab
+    navigate <tab> <url>          Navigate tab to URL
+    screenshot <tab> [path]       Take screenshot
+    snapshot <tab>                Get page structure
+    click <tab> <selector>        Click element by CSS selector
+    fill <tab> <selector> <value> Fill input field
+    new <url>                     Open new tab
+    close <tab>                   Close tab
+
+Tab selection: index number OR partial title/URL match.
+
+Examples:
+    chrome tabs
+    chrome eval whatsapp 'document.title'
+    chrome eval 0 '1+1'
+    chrome screenshot whatsapp /tmp/wa.png
+    chrome navigate 5 https://google.com
+    chrome new https://example.com
+    chrome click whatsapp 'button.send'
+    chrome fill google 'input[name=q]' 'hello world'
+""")
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+        sys.exit(1)
+
+    cmd = sys.argv[1].lower()
+
+    if cmd == "tabs":
+        cmd_tabs()
+
+    elif cmd == "eval":
+        if len(sys.argv) < 4:
+            print("Usage: chrome eval <tab> '<js>'", file=sys.stderr)
+            sys.exit(1)
+        cmd_eval(sys.argv[2], sys.argv[3])
+
+    elif cmd == "navigate":
+        if len(sys.argv) < 4:
+            print("Usage: chrome navigate <tab> <url>", file=sys.stderr)
+            sys.exit(1)
+        cmd_navigate(sys.argv[2], sys.argv[3])
+
+    elif cmd == "screenshot":
+        if len(sys.argv) < 3:
+            print("Usage: chrome screenshot <tab> [path]", file=sys.stderr)
+            sys.exit(1)
+        path = sys.argv[3] if len(sys.argv) > 3 else None
+        cmd_screenshot(sys.argv[2], path)
+
+    elif cmd == "snapshot":
+        if len(sys.argv) < 3:
+            print("Usage: chrome snapshot <tab>", file=sys.stderr)
+            sys.exit(1)
+        cmd_snapshot(sys.argv[2])
+
+    elif cmd == "click":
+        if len(sys.argv) < 4:
+            print("Usage: chrome click <tab> <selector>", file=sys.stderr)
+            sys.exit(1)
+        cmd_click(sys.argv[2], sys.argv[3])
+
+    elif cmd == "fill":
+        if len(sys.argv) < 5:
+            print("Usage: chrome fill <tab> <selector> <value>", file=sys.stderr)
+            sys.exit(1)
+        cmd_fill(sys.argv[2], sys.argv[3], sys.argv[4])
+
+    elif cmd == "new":
+        if len(sys.argv) < 3:
+            print("Usage: chrome new <url>", file=sys.stderr)
+            sys.exit(1)
+        cmd_new(sys.argv[2])
+
+    elif cmd == "close":
+        if len(sys.argv) < 3:
+            print("Usage: chrome close <tab>", file=sys.stderr)
+            sys.exit(1)
+        cmd_close(sys.argv[2])
+
+    else:
+        print(f"Unknown command: {cmd}", file=sys.stderr)
+        usage()
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
